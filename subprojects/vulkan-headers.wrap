@@ -1,0 +1,14 @@
+[wrap-file]
+directory = Vulkan-Headers-1.4.368
+source_url = https://github.com/KhronosGroup/Vulkan-Headers/archive/v1.4.368.tar.gz
+source_filename = vulkan-headers-1.4.368.tar.gz
+source_hash = 5c5c6f64fcce28a24cc934143a048707af036a858e4ed11d7f71fe016006ecda
+source_fallback_url = https://wrapdb.mesonbuild.com/v2/vulkan-headers_1.4.368-1/get_source/vulkan-headers-1.4.368.tar.gz
+patch_filename = vulkan-headers_1.4.368-1_patch.zip
+patch_url = https://wrapdb.mesonbuild.com/v2/vulkan-headers_1.4.368-1/get_patch
+patch_fallback_url = https://github.com/mesonbuild/wrapdb/releases/download/vulkan-headers_1.4.368-1/vulkan-headers_1.4.368-1_patch.zip
+patch_hash = c70321efbe8d35704a09d0a269d0abf57a5af9364faa8de855ce6c96f7384e33
+wrapdb_version = 1.4.368-1
+
+[provide]
+dependency_names = VulkanHeaders
