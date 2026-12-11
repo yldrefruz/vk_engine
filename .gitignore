@@ -3,3 +3,5 @@ build/
 compile_commands.json
 subprojects/*
 !subprojects/*.wrap
+!subprojects/sal/
+!subprojects/packagefiles/

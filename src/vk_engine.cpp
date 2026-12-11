@@ -1,15 +1,17 @@
 #include "vk_engine.hpp"
-#include "SDL3/SDL.h"
 #include "SDL3/SDL_vulkan.h"
+#include "spdlog/sinks/callback_sink.h"
 #include "spdlog/spdlog.h"
+#include "vk_mem_alloc.h"
 #include "vulkan/vulkan.hpp"
 #include "vulkan/vulkan_core.h"
 #include "window.hpp"
 #include <SDL3/SDL_init.h>
 #include <SDL3/SDL_oldnames.h>
 #include <limits>
-#include <optional>
 #include <spdlog/common.h>
+
+#define VMA_IMPLEMENTATION
 
 #if ENG_USE_VK_DBG_UTILS
 vk::Bool32
@@ -49,6 +51,9 @@ static std::vector<const char *> INSTANCE_LAYERS = {};
 
 static std::vector<const char *> DEVICE_EXTENSIONS = {
     vk::KHRSwapchainExtensionName,
+    vk::EXTDescriptorHeapExtensionName,
+    vk::EXTDescriptorIndexingExtensionName,
+    vk::KHRMaintenance5ExtensionName,
 };
 static std::vector<const char *> DEVICE_LAYERS = {};
 
@@ -56,9 +61,14 @@ vk::Instance gVkInstance;
 vk::PhysicalDevice gVkPhysicalDevice;
 vk::Device gVkDevice;
 vk::detail::DispatchLoaderDynamic gVkDLDI;
+VmaAllocator gVmaAllocator;
 bool gIsRunningHeadless = false;
 bool gRunning = true;
 std::uint64_t gFrameIndex = 0;
+DescriptorHeapManager gResourceHeapManager;
+DescriptorHeapManager gSamplerHeapManager;
+std::unordered_map<VkDescriptorType, DescriptorHeapManager::Partition *>
+    gStagingDescriptorHeapPartitions;
 
 struct QueueData {
   vk::Queue mVkQueue;
@@ -245,21 +255,29 @@ void create_device_and_queues() {
   reduce_queue(gGraphicsQueue);
   reduce_queue(gTransferQueue);
   reduce_queue(gComputeQueue);
-  auto deviceFeatures =
-      gVkPhysicalDevice
-          .getFeatures2<vk::PhysicalDeviceFeatures2,
-                        vk::PhysicalDeviceSynchronization2Features>();
+  auto deviceFeatures = gVkPhysicalDevice.getFeatures2<
+      vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceSynchronization2Features,
+      vk::PhysicalDeviceBufferDeviceAddressFeatures>();
   if (deviceFeatures.get<vk::PhysicalDeviceSynchronization2Features>()
           .synchronization2 == vk::False) {
     spdlog::critical(
         "This application requires vulkan's synchronization2 feature.");
     std::terminate();
   }
+  if (auto deviceAddrFeats =
+          deviceFeatures.get<vk::PhysicalDeviceBufferDeviceAddressFeatures>();
+      deviceAddrFeats.bufferDeviceAddress != vk::True) {
+    spdlog::critical(
+        "This appliation requires vulkan's buffer device address features");
+  }
   vk::StructureChain<vk::PhysicalDeviceFeatures2KHR,
-                     vk::PhysicalDeviceSynchronization2Features>
+                     vk::PhysicalDeviceSynchronization2Features,
+                     vk::PhysicalDeviceBufferDeviceAddressFeatures>
       devFeaturesNext;
   devFeaturesNext.get<vk::PhysicalDeviceSynchronization2Features>()
       .synchronization2 = vk::True;
+  devFeaturesNext.get<vk::PhysicalDeviceBufferDeviceAddressFeatures>()
+      .bufferDeviceAddress = vk::True;
 
   vk::DeviceCreateInfo createInfo(
       {}, queueCreateInfos, DEVICE_LAYERS, DEVICE_EXTENSIONS, nullptr,
@@ -336,6 +354,113 @@ void setup_vulkan_instance() {
   gVkDLDI.init(gVkInstance, vkGetInstanceProcAddr);
 }
 
+void init_vma() {
+  VmaAllocatorCreateInfo allocaInfo{
+      .flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT,
+      .physicalDevice = gVkPhysicalDevice,
+      .device = gVkDevice,
+      .preferredLargeHeapBlockSize = 0,
+      .pAllocationCallbacks = nullptr,
+      .pDeviceMemoryCallbacks = nullptr,
+      .pHeapSizeLimit = nullptr,
+      .pVulkanFunctions = nullptr,
+      .instance = gVkInstance,
+      .vulkanApiVersion = VK_API_VERSION_1_3,
+#if VMA_EXTERNAL_MEMORY
+      .pTypeExternalMemoryHandleTypes = nullptr,
+#endif
+  };
+
+  vmaCreateAllocator(&allocaInfo, &gVmaAllocator);
+}
+
+inline constexpr std::size_t
+get_default_descriptor_count(VkDescriptorType descriptor) {
+  auto mapper = [&]() -> std::size_t {
+    switch (descriptor) {
+    case VK_DESCRIPTOR_TYPE_SAMPLER:
+      return 256;
+    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+      return 0;
+    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+      return 65'536;
+    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+      return 4'096;
+    case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+      return 1'024;
+    case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+      return 1'024;
+    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+      return 4'096;
+    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+      return 16'384;
+    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+      return 1'024;
+    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+      return 1'024;
+    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+      return 64;
+    case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+      return 256;
+    case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+      return 4'096;
+    case VK_DESCRIPTOR_TYPE_PARTITIONED_ACCELERATION_STRUCTURE_NV:
+      return 2'048;
+    case VK_DESCRIPTOR_TYPE_MUTABLE_EXT:
+      return 16'384;
+    default:
+    case VK_DESCRIPTOR_TYPE_MAX_ENUM:
+    case VK_DESCRIPTOR_TYPE_TENSOR_ARM:
+    case VK_DESCRIPTOR_TYPE_BLOCK_MATCH_IMAGE_QCOM:
+    case VK_DESCRIPTOR_TYPE_SAMPLE_WEIGHT_IMAGE_QCOM:
+    case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_NV:
+      return 0;
+    }
+  };
+  return mapper() * FRAMES_IN_FLIGHT;
+}
+
+void allocate_descriptor_heaps() {
+  auto queriedProps =
+      gVkPhysicalDevice
+          .getProperties2<vk::PhysicalDeviceProperties2,
+                          vk::PhysicalDeviceDescriptorHeapPropertiesEXT>();
+  auto heapProps =
+      queriedProps.get<vk::PhysicalDeviceDescriptorHeapPropertiesEXT>();
+  gSamplerHeapManager.mReservedSize = heapProps.minSamplerHeapReservedRange;
+  gResourceHeapManager.mReservedSize = heapProps.minResourceHeapReservedRange;
+  gStagingDescriptorHeapPartitions.insert({
+      VK_DESCRIPTOR_TYPE_SAMPLER,
+      gSamplerHeapManager.add_partition(
+          heapProps.samplerHeapAlignment,
+          gVkPhysicalDevice.getDescriptorSizeEXT(
+              vk::DescriptorType(VK_DESCRIPTOR_TYPE_SAMPLER), gVkDLDI),
+          get_default_descriptor_count(VK_DESCRIPTOR_TYPE_SAMPLER)),
+  });
+  auto toCreateHeaps = std::to_array({
+      VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+      VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+      VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+      VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
+      VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+  });
+  for (const auto &toCreateHeap : toCreateHeaps) {
+    gStagingDescriptorHeapPartitions.insert({
+        toCreateHeap,
+        gResourceHeapManager.add_partition(
+            heapProps.samplerHeapAlignment,
+            gVkPhysicalDevice.getDescriptorSizeEXT(
+                vk::DescriptorType(toCreateHeap), gVkDLDI),
+            get_default_descriptor_count(toCreateHeap)),
+    });
+  }
+  gResourceHeapManager.finalize();
+  gSamplerHeapManager.finalize();
+}
+
 struct FrameInFlight {
   vk::CommandBuffer mCmdBuffer;
   vk::CommandPool mCmdPool;
@@ -359,7 +484,7 @@ struct FrameInFlight {
     gVkDevice.freeCommandBuffers(mCmdPool, cmdBuffers);
     gVkDevice.destroy(mCmdPool);
   }
-} *gFramesInFlight[3];
+} *gFramesInFlight[FRAMES_IN_FLIGHT];
 
 int main(int, char **) {
   SDL_SetAppMetadata("vkengine", "1.0.0", "com.yldrefruz.vkengine");
@@ -369,8 +494,15 @@ int main(int, char **) {
   SDL_SetAppMetadataProperty(SDL_PROP_APP_METADATA_URL_STRING,
                              "https://github.com/yldrefruz/vk_engine");
   SDL_SetAppMetadataProperty(SDL_PROP_APP_METADATA_TYPE_STRING, "game");
+  std::shared_ptr<spdlog::sinks::sink> criticalCallback =
+      std::make_unique<spdlog::sinks::callback_sink_mt>(
+          [](const spdlog::details::log_msg &msg) {
+            if (msg.level == spdlog::level::level_enum::critical) {
+              std::terminate();
+            }
+          });
+  spdlog::default_logger()->sinks().push_back(criticalCallback);
   SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS);
-
   setup_vulkan_instance();
 
   // Create a mandatory test window to check for swapchain present support.
@@ -384,13 +516,16 @@ int main(int, char **) {
 
   create_device_and_queues();
   gVkDLDI.init(gVkDevice);
+  init_vma();
+  allocate_descriptor_heaps();
+
+  /// Upload a very basic cube mesh to the gpu.
 
   auto mainWindow = Window::create("vk_engine main", 1280, 720);
 
-  for (int i = 0; i < 3; ++i) {
+  for (std::size_t i = 0; i < FRAMES_IN_FLIGHT; ++i) {
     gFramesInFlight[i] = new FrameInFlight();
   }
-
   while (gRunning) {
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
@@ -398,14 +533,29 @@ int main(int, char **) {
         gRunning = false;
       }
     }
-    const size_t frameInFlightIndex = gFrameIndex % 3;
+    const size_t frameInFlightIndex = gFrameIndex % FRAMES_IN_FLIGHT;
     FrameInFlight &frameInFlight = *gFramesInFlight[frameInFlightIndex];
     (void)gVkDevice.waitForFences(1, &frameInFlight.mFrameReadyFence, vk::False,
                                   std::numeric_limits<std::uint64_t>::max());
     (void)gVkDevice.resetFences(1, &frameInFlight.mFrameReadyFence);
-    frameInFlight.mCmdBuffer.reset();
+    vk::CommandBuffer &cmdBuffer = frameInFlight.mCmdBuffer;
+    cmdBuffer.reset();
     gVkDevice.resetCommandPool(frameInFlight.mCmdPool);
-    frameInFlight.mCmdBuffer.begin(vk::CommandBufferBeginInfo());
+    cmdBuffer.begin(vk::CommandBufferBeginInfo());
+    cmdBuffer.bindSamplerHeapEXT(
+        vk::BindHeapInfoEXT(
+            vk::DeviceAddressRangeEXT(
+                gVkDevice.getBufferAddress(gSamplerHeapManager.mActualBuffer),
+                gSamplerHeapManager.mActualBufferSize),
+            0, gSamplerHeapManager.mReservedSize),
+        gVkDLDI);
+    cmdBuffer.bindResourceHeapEXT(
+        vk::BindHeapInfoEXT(
+            vk::DeviceAddressRangeEXT(
+                gVkDevice.getBufferAddress(gResourceHeapManager.mActualBuffer),
+                gResourceHeapManager.mActualBufferSize),
+            0, gResourceHeapManager.mReservedSize),
+        gVkDLDI);
     std::vector<vk::SemaphoreSubmitInfo> waitSemaphores;
     std::vector<vk::SwapchainKHR> presentSwapchains;
     std::vector<std::uint32_t> presentSwapchainImageIndices;
@@ -437,13 +587,13 @@ int main(int, char **) {
                                     VK_REMAINING_MIP_LEVELS, 0,
                                     VK_REMAINING_ARRAY_LAYERS));
 
-      frameInFlight.mCmdBuffer.pipelineBarrier2(
+      cmdBuffer.pipelineBarrier2(
           vk::DependencyInfo({}, 0, nullptr, 0, nullptr, 1, &barrier));
       std::array<vk::ImageSubresourceRange, 1> clearSubresourceRange = {
           vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eColor, 0,
                                     VK_REMAINING_MIP_LEVELS, 0,
                                     VK_REMAINING_ARRAY_LAYERS)};
-      frameInFlight.mCmdBuffer.clearColorImage(
+      cmdBuffer.clearColorImage(
           swapchainImage, vk::ImageLayout::eTransferDstOptimal,
           vk::ClearColorValue(1.0f, 0.0f, 0.0f, 1.0f), clearSubresourceRange);
 
@@ -453,25 +603,132 @@ int main(int, char **) {
       barrier.dstStageMask = vk::PipelineStageFlagBits2::eNone;
       barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
       barrier.dstAccessMask = vk::AccessFlagBits2::eNone;
-      frameInFlight.mCmdBuffer.pipelineBarrier2(
+      cmdBuffer.pipelineBarrier2(
           vk::DependencyInfo({}, 0, nullptr, 0, nullptr, 1, &barrier));
       // Render window contents.
     }
-    frameInFlight.mCmdBuffer.end();
+    cmdBuffer.end();
     std::array<vk::CommandBufferSubmitInfo, 1> cmdBufferSubmitInfo;
-    cmdBufferSubmitInfo[0].setCommandBuffer(frameInFlight.mCmdBuffer);
+    cmdBufferSubmitInfo[0].setCommandBuffer(cmdBuffer);
     vk::SubmitInfo2 submitInfo({}, waitSemaphores, cmdBufferSubmitInfo, {});
     gGraphicsQueue.mVkQueue.submit2(submitInfo, frameInFlight.mFrameReadyFence);
     (void)gPresentQueue.mVkQueue.presentKHR(vk::PresentInfoKHR(
         0, nullptr, presentSwapchains.size(), presentSwapchains.data(),
         presentSwapchainImageIndices.data()));
   }
-  for (int i = 0; i < 3; ++i) {
+  for (std::size_t i = 0; i < FRAMES_IN_FLIGHT; ++i) {
     delete gFramesInFlight[i];
   }
   mainWindow.reset();
   SDL_Quit();
+  gResourceHeapManager.destroy();
+  gSamplerHeapManager.destroy();
+  vmaDestroyAllocator(gVmaAllocator);
   gVkDevice.destroy();
   gVkInstance.destroy();
   return 0;
+}
+
+void DescriptorHeapManager::destroy() {
+  vmaUnmapMemory(gVmaAllocator, mVmaAllocationStaging);
+  for (auto &partition : mPartitions) {
+    vmaClearVirtualBlock(partition.mVirtualBlock);
+    vmaDestroyVirtualBlock(partition.mVirtualBlock);
+  }
+  vmaDestroyBuffer(gVmaAllocator, mStagingBuffer, mVmaAllocationStaging);
+  vmaDestroyBuffer(gVmaAllocator, mActualBuffer, mVmaAllocationActual);
+}
+
+void DescriptorHeapManager::finalize_staging() {
+  std::size_t mBufferSize = 0;
+  for (auto &partition : mPartitions) {
+    // calculate the partition's size.
+    partition.mElementStride =
+        align_up(partition.mElementSize, partition.mElementAlignment);
+    // align up the partition to its alignment.
+    mBufferSize += align_up(partition.mElementStride * partition.mElementCount,
+                            partition.mPartitionAlignment);
+  }
+  // Allocate a staging buffer.
+  VkBufferCreateInfo bufferCreateInfo{
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .pNext = nullptr,
+      .flags = 0,
+      .size = mBufferSize,
+      .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+      .queueFamilyIndexCount = 0,
+      .pQueueFamilyIndices = nullptr,
+  };
+  VmaAllocationCreateInfo allocationCreateInfo{
+      .flags = VMA_ALLOCATION_CREATE_STRATEGY_MIN_OFFSET_BIT |
+               VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT,
+      .usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+      .requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+      .preferredFlags = 0,
+      .memoryTypeBits = std::numeric_limits<std::uint32_t>::max(),
+      .pool = VK_NULL_HANDLE,
+      .pUserData = nullptr,
+      .priority = 1.f,
+  };
+  VmaAllocationInfo allocationInfo;
+  VkBuffer buf;
+  vmaCreateBuffer(gVmaAllocator, &bufferCreateInfo, &allocationCreateInfo, &buf,
+                  &mVmaAllocationStaging, &allocationInfo);
+  mStagingBuffer = buf;
+  // Map the memory if it is a staging memory.
+  vmaMapMemory(gVmaAllocator, mVmaAllocationStaging, &mStagingBufferStart);
+  // Assign start of each partition.
+  void *currentStart = mStagingBufferStart;
+  for (auto &partition : mPartitions) {
+    partition.mPartitionStart =
+        align_up(currentStart, partition.mPartitionAlignment);
+    currentStart = std::bit_cast<void *>(
+        std::bit_cast<size_t>(currentStart) +
+        align_up(partition.mElementStride * partition.mElementCount,
+                 partition.mPartitionAlignment));
+  }
+}
+
+void DescriptorHeapManager::finalize_actual() {
+  std::size_t mBufferSize = mReservedSize;
+  for (auto &partition : mPartitions) {
+    // calculate the partition's size.
+    partition.mElementStride =
+        align_up(partition.mElementSize, partition.mElementAlignment);
+    // align up the partition to its alignment.
+    mBufferSize += align_up(partition.mElementStride * partition.mElementCount,
+                            partition.mPartitionAlignment);
+  }
+  // Allocate a staging buffer.
+  VkBufferCreateInfo bufferCreateInfo{
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .pNext = nullptr,
+      .flags = 0,
+      .size = mBufferSize,
+      .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+               VK_BUFFER_USAGE_DESCRIPTOR_HEAP_BIT_EXT |
+               VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+      .queueFamilyIndexCount = 0,
+      .pQueueFamilyIndices = nullptr,
+  };
+
+  VmaAllocationCreateInfo allocationCreateInfo{
+      .flags = VMA_ALLOCATION_CREATE_STRATEGY_MIN_OFFSET_BIT,
+      .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+      .requiredFlags = 0,
+      .preferredFlags = 0,
+      .memoryTypeBits = std::numeric_limits<std::uint32_t>::max(),
+      .pool = VK_NULL_HANDLE,
+      .pUserData = nullptr,
+      .priority = 1.f,
+  };
+  mActualBufferSize = mBufferSize;
+  VmaAllocationInfo allocationInfo;
+  VkBuffer buf;
+  vmaCreateBuffer(gVmaAllocator, &bufferCreateInfo, &allocationCreateInfo, &buf,
+                  &mVmaAllocationActual, &allocationInfo);
+  mActualBuffer = buf;
 }

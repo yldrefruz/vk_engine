@@ -11,7 +11,8 @@ sdl3_dep = dependency('sdl3', fallback: ['sdl3'])
 vulkan_headers_dep = dependency('vulkan-headers', fallback: ['vulkan-headers', 'vulkan_headers_dep'])
 spdlog_dep = dependency('spdlog', fallback: ['spdlog'])
 entt_dep = dependency('entt', fallback: ['entt'])
-vulkan_memory_allocator_dep = dependency('vulkan-memory-allocator', fallback: ['vulkan-memory-allocator'])
+vulkan_memory_allocator_dep = dependency('vulkan-memory-allocator', fallback: ['vulkan-memory-allocator', 'vma_allocator_dep'])
+fastgltf_dep = dependency('fastgltf', fallback: ['fastgltf'])
 vulkan_dep = dependency('vulkan')
 
 dependencies = [
@@ -20,11 +21,18 @@ dependencies = [
   vulkan_headers_dep,
   spdlog_dep,
   entt_dep,
+  fastgltf_dep,
+
   vulkan_memory_allocator_dep,
   vulkan_dep,
 ]
 
-sources = ['src/vk_engine.cpp', 'src/window.cpp']
+if host_machine.system() != 'windows'
+  sal_dep = subproject('sal').get_variable('sal_dep')
+  dependencies += sal_dep
+endif
+
+sources = ['src/vk_engine.cpp', 'src/window.cpp', 'src/vma_setup.cpp']
 
 exe = executable(
   'vk-engine',

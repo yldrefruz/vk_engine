@@ -1,0 +1,6 @@
+[wrap-file]
+directory = fastgltf-1.0.2
+source_url = https://github.com/spnda/fastgltf/archive/refs/tags/v1.0.2.tar.gz
+source_filename = fastgltf-v1.0.2.tar.gz
+source_hash = a0c5eb24f39e1fc5f54f104ca30648856f8618a6d8eaf3fcc15f1c0ac65de073
+diff_files = wrap-patches/fastgltf-1.0.2/0001-Add-meson-build.patch
